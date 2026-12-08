@@ -131,7 +131,15 @@ async function handle(msg) {
       // o total da semana é sempre exato e trafega só a semana. A paginação sobe em
       // `res.page`. Semana raramente passa de 100 entries; se passar, o popup segue
       // a próxima página, mas o total já bate porque a janela é fechada no servidor.
-      return api.recentEntries(cfg, { page: 1, limit: 100, since: startOfWeekISO() });
+      // Mais os 6 últimos SEM `since` (5 finalizados + talvez o rodando): na virada
+      // da semana o ledger não fica vazio — sempre mostra pelo menos os 5 últimos.
+      const [week, last] = await Promise.all([
+        api.recentEntries(cfg, { page: 1, limit: 100, since: startOfWeekISO() }),
+        api.recentEntries(cfg, { page: 1, limit: 6 })
+      ]);
+      if (!week.ok) return week;
+      const ids = new Set(week.data.map((e) => e.id));
+      return { ...week, data: [...week.data, ...(last.ok ? last.data.filter((e) => !ids.has(e.id)) : [])] };
     }
 
     case "entry:duplicate": {

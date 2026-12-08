@@ -270,6 +270,11 @@ body { width: 360px; }
 }
 .manual-times .dash { grid-area: dash; text-align: center; color: var(--text-subtle); }
 
+/* Campos de hora/data são <input type=text> (seguem o locale do app, não o do
+   browser), então a validação é nossa: marca só enquanto há texto que não
+   parseia, e some no blur quando o valor é normalizado. */
+input.invalid { border-color: var(--danger); }
+
 /* Troca de modo/estado: crossfade suave, sem animar altura. */
 @media (prefers-reduced-motion: no-preference) {
   .compose-action, .meta-row, .run-timer, .manual-times, .compose-eyebrow {

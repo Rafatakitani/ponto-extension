@@ -46,7 +46,7 @@
 
   "options_title": { "message": "Preferences — Ponto" },
   "options_api_url_label": { "message": "Server URL" },
-  "options_api_url_hint": { "message": "The address of your self-hosted Ponto, e.g. https://ponto.example.dev" },
+  "options_api_url_hint": { "message": "Leave as is to use pontotracker.com, or enter the address of your self-hosted Ponto." },
   "options_token_label": { "message": "Access token" },
   "options_token_hint": { "message": "Generate a token with write permission under Preferences → Tokens, in the app." },
   "options_token_reveal": { "message": "Show" },
@@ -76,8 +76,7 @@
   "popup_recent_label": {"message": "Recent"},
   "popup_today": {"message": "Today"},
   "popup_yesterday": {"message": "Yesterday"},
-  "popup_empty_ledger": {"message": "Nothing tracked this week. Start the timer above."},
-  "popup_empty_ledger_running": {"message": "Nothing finished this week yet. The timer is running."},
+  "popup_empty_ledger": {"message": "Nothing tracked yet. Start the timer above."},
   "popup_tags_label_all": {"message": "Tags"},
   "popup_tags_count": {"message": "$COUNT$ tags", "placeholders": {"count": {"content": "$1", "example": "3"}}},
   "popup_tag_create": {"message": "+ Create “$NAME$”", "placeholders": {"name": {"content": "$1", "example": "backend"}}},
@@ -92,5 +91,7 @@
   "popup_started_at": {"message": "started $TIME$", "placeholders": {"time": {"content": "$1", "example": "2:05 PM"}}},
   "popup_start_edit_label": {"message": "Start"},
   "popup_start_edit": {"message": "Edit start time"},
-  "popup_start_future_error": {"message": "Start time can't be in the future."}
+  "popup_start_future_error": {"message": "Start time can't be in the future."},
+  "popup_start_invalid_error": {"message": "Couldn't read that time. Try 2:05 PM."},
+  "popup_manual_invalid_error": {"message": "Check the date and times."}
 }

@@ -98,15 +98,21 @@
         <!-- Editor do horário de início (substitui a linha do timer ao editar) -->
         <div class="start-edit" id="start-edit" hidden>
           <label for="start-input" id="start-edit-label" data-i18n="popup_start_edit_label"></label>
-          <input type="datetime-local" id="start-input" step="1">
+          <!-- Ver nota nos campos manuais: type=text pra seguir o locale do app.
+               Aceita "data hora" (a data é opcional; sem ela, mantém o dia atual
+               do started_at). O canônico fica em dataset.value. -->
+          <input type="text" id="start-input" class="tabular-nums" inputmode="numeric">
         </div>
 
         <!-- Linha de tempos (só no modo manual): início – fim · data · duração -->
         <div class="manual-times" id="manual-times" hidden>
-          <input type="time" id="manual-start-time" aria-label="" required>
+          <!-- type=text, não type=time/date: os campos nativos renderizam no locale
+               da UI do browser e ignoram o do app. O valor canônico (HH:MM /
+               YYYY-MM-DD) vive em dataset.value; o .value é só o texto exibido. -->
+          <input type="text" id="manual-start-time" class="tabular-nums" inputmode="numeric" aria-label="" required>
           <span class="dash">–</span>
-          <input type="time" id="manual-end-time" aria-label="" required>
-          <input type="date" id="manual-date" aria-label="" required>
+          <input type="text" id="manual-end-time" class="tabular-nums" inputmode="numeric" aria-label="" required>
+          <input type="text" id="manual-date" class="tabular-nums" inputmode="numeric" aria-label="" required>
           <input type="text" id="manual-duration" class="tabular-nums" inputmode="text" data-i18n-placeholder="popup_manual_duration_placeholder" aria-label="">
         </div>
       </div>

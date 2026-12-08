@@ -2,7 +2,10 @@
 // timer / rodando / manual; abaixo, o histórico agrupado por dia (Clockify-like).
 // Fala com o service worker via chrome.runtime.sendMessage; sem estado remoto próprio.
 
-import { t, applyLocale } from "../shared/i18n.js";
+import {
+  t, applyLocale, locale, formatTime, formatDate,
+  formatTimeValue, parseTimeValue, formatDateValue, parseDateValue, uses24HourClock
+} from "../shared/i18n.js";
 const $ = (sel) => document.querySelector(sel);
 const send = (type, payload) => chrome.runtime.sendMessage({ type, payload });
 
@@ -14,6 +17,13 @@ const ICON_MORE = '<svg viewBox="0 0 24 24" width="15" height="15" fill="current
 // Aplica as strings de UI no DOM. Reexecutável: roda no boot (locale do browser)
 // e de novo quando o locale do app chega/muda, sem string de UI hardcoded.
 function applyI18n() {
+  // Idioma do documento = locale do app. Além da acessibilidade (leitores de tela
+  // pronunciam no idioma certo), é o que faz Firefox/Safari renderizarem os
+  // <input type=time|date|datetime-local> em 12h ou 24h conforme a língua.
+  // No Chrome esses campos seguem o locale da UI do BROWSER e ignoram `lang` —
+  // por isso a hora exibida FORA dos inputs vem do Intl (ver formatTime).
+  document.documentElement.lang = locale() || "pt-BR";
+
   // Textos e placeholders declarados no HTML.
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
   document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => { el.placeholder = t(el.dataset.i18nPlaceholder); });
@@ -47,6 +57,7 @@ const state = {
   projectId: null, taskId: null, tagIds: new Set(),
   mode: "timer",          // "timer" | "manual"
   clockHandle: null,
+  ledgerHandle: null,     // relógio dos totais (dia/semana) com timer rodando
   editingStart: false,    // editando o horário de início do timer rodando?
   startEditInitial: null  // valor do campo ao abrir a edição (detecta no-op)
 };
@@ -67,8 +78,9 @@ function formatHM(totalSeconds) {
   const m = Math.round(totalSeconds / 60);
   return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, "0")}`;
 }
+// Hora no locale do APP (en → 2:05 PM, pt-BR → 14:05), não no do browser.
 function formatClockTime(date) {
-  return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return formatTime(date);
 }
 function projectOf(entry) { return state.catalog.projects.find((p) => p.id === entry?.project_id) || null; }
 
@@ -155,7 +167,8 @@ function beginEditStart() {
   state.editingStart = true;
   // Guarda o valor inicial do campo (já truncado à precisão do input) pra o commit
   // detectar "não mudou nada" sem tropeçar nos milissegundos do started_at do servidor.
-  $("#start-input").value = state.startEditInitial = toLocalInput(new Date(state.entry.started_at));
+  setStartField(new Date(state.entry.started_at));
+  state.startEditInitial = $("#start-input").dataset.value;
   renderCompose();
   $("#start-input").focus();
 }
@@ -165,15 +178,18 @@ function cancelEditStart() {
   renderCompose();
 }
 
-// Confirma a edição: lê o datetime-local como hora LOCAL, valida (não pode ser no
-// futuro) e persiste via PATCH na entry rodando. O elapsed recalcula sozinho no
-// próximo tick, pois deriva de state.entry.started_at (que patchRunning atualiza).
+// Confirma a edição: lê o campo como hora LOCAL, valida (não pode ser no futuro)
+// e persiste via PATCH na entry rodando. O elapsed recalcula sozinho no próximo
+// tick, pois deriva de state.entry.started_at (que patchRunning atualiza).
 function commitEditStart() {
   if (!state.entry) return;
-  const raw = $("#start-input").value;
-  if (!raw) return cancelEditStart();
-  const next = new Date(raw);                 // formato sem offset ⇒ interpretado local
-  if (isNaN(next.getTime())) return cancelEditStart();
+  const text = $("#start-input").value.trim();
+  if (!text) return cancelEditStart();
+  // Campo de texto livre ⇒ pode não parsear. Diferente do datetime-local, aqui
+  // é preciso avisar e segurar o editor aberto em vez de descartar a edição.
+  const next = parseStartField(text, new Date(state.entry.started_at));
+  if (!next) { toast(t("popup_start_invalid_error")); $("#start-input").focus(); return; }
+  const raw = toLocalInput(next);
   // Futuro ⇒ elapsed negativo: avisa e mantém o editor aberto pra correção.
   if (next.getTime() > Date.now()) { toast(t("popup_start_future_error")); $("#start-input").focus(); return; }
 
@@ -394,7 +410,7 @@ function dayLabel(date) {
   const k = dayKey(date);
   if (k === today) return t("popup_today");
   if (k === yest) return t("popup_yesterday");
-  return date.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short" });
+  return formatDate(date);
 }
 
 // Semana começa na segunda (padrão do app). Retorna epoch ms do início da semana.
@@ -408,58 +424,72 @@ function startOfWeek(now) {
 function renderLedger() {
   const ledger = $("#ledger");
   ledger.innerHTML = "";
-  // Ledger da semana atual. O SERVIDOR já filtra por `?since=segunda 00:00` (janela
-  // fechada → total exato), mas ainda filtramos aqui por dois motivos: excluir o
-  // timer RODANDO (vem no array, sem ended_at) e ser um cinto de segurança se o
-  // fetch trouxer algo fora da janela. O rótulo "Esta semana" bate com o conteúdo.
+  clearInterval(state.ledgerHandle);
+  // Ledger = semana atual (o SERVIDOR filtra por `?since=segunda 00:00`, total
+  // exato) + os 5 últimos finalizados, pra virada da semana não deixar o popup
+  // vazio. O timer RODANDO não vira linha (ele está no topo), mas entra no total
+  // do dia e da semana, que seguem contando a cada segundo.
   const weekStart = startOfWeek(new Date());
-  const week = state.entries
-    .filter((e) => e.ended_at && e.duration_seconds != null)
-    .filter((e) => new Date(e.started_at).getTime() >= weekStart);
+  const finished = state.entries.filter((e) => e.ended_at && e.duration_seconds != null);
+  const shown = finished.filter((e, i) => i < 5 || new Date(e.started_at).getTime() >= weekStart);
+  const running = state.entry && new Date(state.entry.started_at);
+  const runningSeconds = () => (running ? (Date.now() - running.getTime()) / 1000 : 0);
 
-  // Vazio: esconde o ledger (senão reservaria 360px em branco) e mostra o convite.
-  $("#ledger").hidden = week.length === 0;
-  $("#ledger-empty").hidden = week.length > 0;
-  $("#week-line").hidden = week.length === 0;
-  if (week.length === 0) {
-    // Com timer RODANDO, "Inicie o timer acima" contradiz o estado (já iniciado).
-    // Troca a cópia: nada FINALIZADO ainda, mas o timer está rodando.
-    $("#ledger-empty p").textContent = t(state.entry ? "popup_empty_ledger_running" : "popup_empty_ledger");
+  // Vazio de verdade só sem nenhum registro (nem semana, nem timer rodando).
+  const empty = shown.length === 0 && !running;
+  $("#ledger").hidden = empty;
+  $("#ledger-empty").hidden = !empty;
+  $("#week-line").hidden = empty;
+  if (empty) {
+    $("#ledger-empty p").textContent = t("popup_empty_ledger");
     return;
   }
 
-  const weekTotal = week.reduce((sum, e) => sum + e.duration_seconds, 0);
-  $("#week-line").querySelector(".week-label").textContent = t("popup_this_week");
-  $("#week-total").textContent = formatHM(weekTotal);
-  $("#week-total").hidden = false;
-
-  // Agrupa por dia (started_at DESC já vem do servidor).
+  // Agrupa por dia (started_at DESC já vem do servidor). O dia do timer rodando
+  // entra primeiro, mesmo que ainda não tenha nada finalizado.
   const groups = new Map();
-  for (const e of week) {
-    const k = dayKey(new Date(e.started_at));
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(e);
+  if (running) groups.set(dayKey(running), { date: running, rows: [] });
+  for (const e of shown) {
+    const date = new Date(e.started_at);
+    const k = dayKey(date);
+    if (!groups.has(k)) groups.set(k, { date, rows: [] });
+    groups.get(k).rows.push(e);
   }
 
-  for (const [, rows] of groups) {
+  const weekFinished = finished
+    .filter((e) => new Date(e.started_at).getTime() >= weekStart)
+    .reduce((sum, e) => sum + e.duration_seconds, 0);
+  const runningInWeek = running && running.getTime() >= weekStart;
+  $("#week-line").querySelector(".week-label").textContent = t("popup_this_week");
+  $("#week-total").hidden = false;
+
+  const ticks = [() => { $("#week-total").textContent = formatHM(weekFinished + (runningInWeek ? runningSeconds() : 0)); }];
+
+  for (const [k, { date, rows }] of groups) {
     const group = document.createElement("div");
     group.className = "day-group";
     const total = rows.reduce((sum, e) => sum + e.duration_seconds, 0);
+    const live = running && k === dayKey(running);
 
     const head = document.createElement("div");
     head.className = "day-header";
     const name = document.createElement("span");
     name.className = "day-name";
-    name.textContent = dayLabel(new Date(rows[0].started_at));
+    name.textContent = dayLabel(date);
     const dtot = document.createElement("span");
     dtot.className = "day-total tabular-nums";
-    dtot.textContent = formatHM(total);
+    if (live) ticks.push(() => { dtot.textContent = formatHM(total + runningSeconds()); });
+    else dtot.textContent = formatHM(total);
     head.append(name, dtot);
     group.appendChild(head);
 
     for (const e of rows) group.appendChild(renderEntryRow(e));
     ledger.appendChild(group);
   }
+
+  const tick = () => ticks.forEach((f) => f());
+  tick();
+  if (running) state.ledgerHandle = setInterval(tick, 1000);
 }
 
 function renderEntryRow(e) {
@@ -556,7 +586,7 @@ function toggleEntryMenu(entry, row, anchor) {
 
 async function resumeEntry(id) {
   const res = await send("entry:duplicate", { id });
-  if (res.ok) { state.entry = res.data; renderCompose(); }
+  if (res.ok) { state.entry = res.data; renderCompose(); renderLedger(); }
   else if (res.status === 409) toast(t("popup_error_conflict"));
   else fail(res);
 }
@@ -575,6 +605,7 @@ async function start() {
     state.entry = res.data;
     if (res.warning === "extras") toast(t("popup_error_extras"));
     renderCompose();
+    renderLedger();
   } else if (res.status === 409) toast(t("popup_error_conflict"));
   else fail(res);
 }
@@ -597,9 +628,9 @@ function toggleMode() {
   if (state.mode === "manual") {
     const now = new Date();
     const hourAgo = new Date(now.getTime() - 3600 * 1000);
-    $("#manual-start-time").value = toTimeInput(hourAgo);
-    $("#manual-end-time").value = toTimeInput(now);
-    $("#manual-date").value = toDateInput(now);
+    setFieldTime($("#manual-start-time"), toTimeInput(hourAgo));
+    setFieldTime($("#manual-end-time"), toTimeInput(now));
+    setFieldDate($("#manual-date"), toDateInput(now));
     syncDurationFromRange();
   }
   renderCompose();
@@ -607,10 +638,16 @@ function toggleMode() {
 }
 
 async function saveManual() {
-  const date = $("#manual-date").value;
-  const st = $("#manual-start-time").value;
-  const et = $("#manual-end-time").value;
-  if (!date || !st || !et) return toast(t("popup_manual_incomplete"));
+  const date = getFieldDate($("#manual-date"));
+  const st = getFieldTime($("#manual-start-time"));
+  const et = getFieldTime($("#manual-end-time"));
+  // Campo vazio e campo com texto que não parseia são casos distintos: o primeiro
+  // é "faltou preencher", o segundo é "está escrito errado".
+  const blank = (el) => el.value.trim() === "";
+  if (!date || !st || !et) {
+    const anyBlank = blank($("#manual-date")) || blank($("#manual-start-time")) || blank($("#manual-end-time"));
+    return toast(t(anyBlank ? "popup_manual_incomplete" : "popup_manual_invalid_error"));
+  }
   const started = new Date(`${date}T${st}`);
   let ended = new Date(`${date}T${et}`);
   // Fim antes do início ⇒ atravessou meia-noite: soma 1 dia.
@@ -649,17 +686,17 @@ function primaryAction() {
 // --- Campos ligados início·fim·duração (porta fiel do duration-fields) --------
 
 function syncDurationFromRange() {
-  const start = timeToMinutes($("#manual-start-time").value);
-  let end = timeToMinutes($("#manual-end-time").value);
+  const start = timeToMinutes(getFieldTime($("#manual-start-time")));
+  let end = timeToMinutes(getFieldTime($("#manual-end-time")));
   if (start == null || end == null) return;
   if (end <= start) end += 1440;              // atravessa meia-noite
   $("#manual-duration").value = formatDurationClock(end - start);
 }
 function syncEndFromDuration() {
-  const start = timeToMinutes($("#manual-start-time").value);
+  const start = timeToMinutes(getFieldTime($("#manual-start-time")));
   const minutes = parseDuration($("#manual-duration").value);
   if (start == null || minutes == null) return;
-  $("#manual-end-time").value = minutesToTime((start + minutes) % 1440);
+  setFieldTime($("#manual-end-time"), minutesToTime((start + minutes) % 1440));
 }
 function timeToMinutes(v) {
   if (!v) return null;
@@ -687,8 +724,9 @@ function parseDuration(raw) {
 function formatDurationClock(totalMinutes) {
   return `${Math.floor(totalMinutes / 60)}:${String(totalMinutes % 60).padStart(2, "0")}`;
 }
-// Valor pro <input type=datetime-local step=1>: YYYY-MM-DDTHH:MM:SS em hora LOCAL
-// (o input não leva timezone; ler de volta com new Date(v) reinterpreta como local).
+// Canônico do campo de início: YYYY-MM-DDTHH:MM:SS em hora LOCAL (sem timezone;
+// ler de volta com new Date(v) reinterpreta como local). Mantém os segundos —
+// é o que permite editar a hora sem perder a precisão do started_at.
 function toLocalInput(date) {
   const pad = (n) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
@@ -701,6 +739,210 @@ function toTimeInput(date) {
 function toDateInput(date) {
   const pad = (n) => String(n).padStart(2, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+// --- Campos de hora/data (texto + valor canônico) -----------------------------
+//
+// Os campos são <input type=text> pra seguirem o locale do APP (os nativos seguem
+// o do browser). Estes acessores preservam o contrato antigo do .value nativo: o
+// resto do código continua lendo/escrevendo "HH:MM" e "YYYY-MM-DD" e não vê o
+// texto localizado. O canônico mora em dataset.value; o .value é só o display.
+//
+// dataset.value vazio = o que está digitado ainda não parseia (usuário no meio da
+// digitação, ou lixo). Quem lê trata como "campo inválido", igual a um input
+// nativo vazio — daí saveManual cair no toast de incompleto em vez de gravar.
+
+function setFieldTime(el, hhmm) {
+  el.dataset.value = hhmm || "";
+  el.value = hhmm ? formatTimeValue(hhmm) : "";
+  el.dataset.lastGood = el.value;   // ponto de retorno pro enforceShape
+}
+function getFieldTime(el) { return el.dataset.value || null; }
+
+function setFieldDate(el, iso) {
+  el.dataset.value = iso || "";
+  el.value = iso ? formatDateValue(iso) : "";
+  el.dataset.lastGood = el.value;
+}
+function getFieldDate(el) { return el.dataset.value || null; }
+
+// A validação é de FORMA INTEIRA, não caractere a caractere: o texto só é aceito
+// se for prefixo de algo que pode virar um valor válido. Filtrar por caractere
+// solto não funciona — "a" depois de dígito é legítimo (AM/PM), mas "09:05aaaa"
+// não, e um filtro sem visão da string toda deixa passar a repetição.
+//
+// Cada regex casa o valor COMPLETO e todos os seus prefixos digitáveis, com os
+// quantificadores opcionais ({0,2}, ?) representando "o usuário ainda está
+// digitando". A tecla que levaria a string pra fora da forma é descartada.
+//
+// O sufixo AM/PM só existe em locale de 12h: em pt-BR digitar "a" não leva a
+// lugar nenhum, então a letra é recusada de saída. Por isso as formas são
+// construídas sob demanda (o locale só é conhecido depois das prefs chegarem) em
+// vez de fixadas no módulo.
+// Corpo numérico de cada campo (sem sufixo).
+const TIME_BODY = "\\d{0,2}([:h.]?\\d{0,2})?";
+const TIME_SEC_BODY = "\\d{0,2}([:h.]?\\d{0,2}([:.]?\\d{0,2})?)?";
+const DATE_BODY = "\\d{0,2}([/.\\-]?\\d{0,2}([/.\\-]?\\d{0,4})?)?";
+// Sufixo AM/PM: só em locale de 12h, e só DEPOIS de pelo menos um dígito — daí
+// ser uma alternativa (corpo | corpo-com-dígito + sufixo) em vez de um grupo
+// opcional com lookbehind, que desgruda o separador quando o corpo está vazio.
+const withSuffix = (body) => uses24HourClock()
+  ? `^${body}$`
+  : `^(${body}|${body.replace("\\d{0,2}", "\\d{1,2}")}\\s?[ap](\\.?\\s?m\\.?)?)$`;
+
+const timeShape    = () => new RegExp(withSuffix(TIME_BODY), "i");
+const timeSecShape = () => new RegExp(withSuffix(TIME_SEC_BODY), "i");
+// "1", "13/", "13/08", "13/08/20", "13/08/2026" — só dígitos e separadores.
+const dateShape    = () => new RegExp(`^${DATE_BODY}$`);
+// Campo de início: data + espaço + hora com segundos; a data é opcional (só hora
+// mantém o dia atual).
+// O withSuffix genérico não serve aqui: seus grupos são todos opcionais, e o
+// replace que exige um dígito não os alcança — "a" sozinho passaria. A variante
+// com sufixo é escrita à mão, ancorada num dígito antes da letra.
+const START_BODY = `(${DATE_BODY})?\\s?(${TIME_SEC_BODY})?`;
+const startShape = () => new RegExp(
+  uses24HourClock() ? `^${START_BODY}$` : `^(${START_BODY}|${START_BODY}\\d\\s?[ap](\\.?\\s?m\\.?)?)$`, "i");
+
+// Rejeita a última edição se ela tirou o texto da forma esperada, restaurando o
+// valor anterior e a posição do cursor. Guardamos o último texto ACEITO no
+// próprio elemento: no `input` o valor antigo já se perdeu.
+function enforceShape(el, shape) {
+  const val = el.value;
+  // Vazio é sempre aceito: apagar tudo pra recomeçar não pode ser bloqueado.
+  if (val === "" || shape.test(val)) { el.dataset.lastGood = val; return; }
+  const good = el.dataset.lastGood ?? "";
+  const pos = Math.max(0, el.selectionStart - (val.length - good.length));
+  el.value = good;
+  el.setSelectionRange(pos, pos);
+}
+
+// Setas ↑/↓ ajustam o valor, como no input nativo: ±1 minuto na hora (±1 hora com
+// Shift) e ±1 dia na data. Só funciona quando o campo já tem valor válido.
+function bindStepKeys(el, { get, set, step }) {
+  el.addEventListener("keydown", (e) => {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+    const cur = get(el);
+    if (!cur) return;
+    e.preventDefault();
+    set(el, step(cur, e.key === "ArrowUp" ? 1 : -1, e.shiftKey));
+    el.dispatchEvent(new Event("input"));
+  });
+}
+
+// Reparse a cada tecla: mantém o canônico em dia sem reescrever o texto embaixo
+// do cursor (normalizar durante a digitação move o caret e atrapalha).
+function bindTimeField(el, onChange) {
+  el.addEventListener("input", () => {
+    enforceShape(el, timeShape());
+    el.dataset.value = parseTimeValue(el.value) || "";
+    el.classList.toggle("invalid", el.value.trim() !== "" && !el.dataset.value);
+    onChange?.();
+  });
+  bindStepKeys(el, {
+    get: getFieldTime,
+    set: setFieldTime,
+    step: (hhmm, dir, big) => {
+      const [h, m] = hhmm.split(":").map(Number);
+      const total = (h * 60 + m + dir * (big ? 60 : 1) + 1440) % 1440;
+      return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+    }
+  });
+  // Só no blur o texto vira a forma canônica exibida ("9" → "09:00" / "9:00 AM").
+  // Se o texto não parseia (um "a" pendente de "9:05 am", p. ex.), tenta salvar o
+  // que dá: reparseia ignorando a cauda incompleta, e só então desiste.
+  el.addEventListener("blur", () => {
+    const salvaged = el.dataset.value || parseTimeValue(el.value.replace(/[a-z.\s]+$/i, ""));
+    setFieldTime(el, salvaged || null);
+    el.classList.remove("invalid");
+  });
+}
+
+function bindDateField(el, onChange) {
+  el.addEventListener("input", () => {
+    enforceShape(el, dateShape());
+    el.dataset.value = parseDateValue(el.value) || "";
+    el.classList.toggle("invalid", el.value.trim() !== "" && !el.dataset.value);
+    onChange?.();
+  });
+  bindStepKeys(el, {
+    get: getFieldDate,
+    set: setFieldDate,
+    step: (iso, dir, big) => {
+      const [y, mo, d] = iso.split("-").map(Number);
+      const dt = new Date(y, mo - 1, d + dir * (big ? 7 : 1));
+      return toDateInput(dt);
+    }
+  });
+  // Como no campo de hora: normaliza o que parseia e tenta salvar o resto tirando
+  // um separador solto no fim ("13/08/" → 13/08 do ano corrente).
+  el.addEventListener("blur", () => {
+    const salvaged = el.dataset.value || parseDateValue(el.value.replace(/[/.\-\s]+$/, ""));
+    setFieldDate(el, salvaged || null);
+    el.classList.remove("invalid");
+  });
+}
+
+// --- Campo do horário de início (data + hora + segundos) ----------------------
+//
+// Substitui o <input type=datetime-local step=1>. Exibe "<data> <hora>" no locale
+// do app e guarda o Date canônico (ISO local, sem timezone) em dataset.value.
+
+// Segundos importam aqui: o started_at tem precisão de segundo e editar a hora
+// não pode zerá-los silenciosamente (mudaria o elapsed em até 59s).
+function formatStartDisplay(date) {
+  return `${formatDateValue(toDateInput(date))} ${formatTime(date, secondsTimeOpts())}`;
+}
+function secondsTimeOpts() {
+  return uses24HourClock()
+    ? { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }
+    : { hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true };
+}
+
+function setStartField(date) {
+  $("#start-input").dataset.value = toLocalInput(date);
+  $("#start-input").value = formatStartDisplay(date);
+  $("#start-input").dataset.lastGood = $("#start-input").value;
+}
+
+// Lê o campo → Date local, ou null. A data é OPCIONAL: só hora ("9:30", "14:05")
+// mantém o dia de `fallbackDate`, que é o caso comum de "errei só a hora".
+function parseStartField(text, fallbackDate) {
+  const raw = String(text).trim();
+  if (!raw) return null;
+
+  // Separa a parte de data (se houver) da de hora. A hora é sempre o final da
+  // string, e pode levar sufixo am/pm — daí o pedaço opcional no fim.
+  const m = raw.match(/^(?:(.*?)[\s,]+)?(\d{1,2}(?:[:h.]\d{1,2}(?:[:.]\d{1,2})?)?(?:\s*[ap]\.?\s?m\.?)?)$/i);
+  if (!m) return null;
+  const [, datePart, timePart] = m;
+
+  // Segundos: parseTimeValue só devolve HH:MM, então extraímos à parte.
+  const secMatch = timePart.match(/^\d{1,2}[:h.]\d{1,2}[:.](\d{1,2})/);
+  const seconds = secMatch ? Number(secMatch[1]) : 0;
+  if (seconds > 59) return null;
+  const hhmm = parseTimeValue(secMatch ? timePart.replace(/([:.])\d{1,2}(?=\s*(?:[ap]\.?\s?m\.?)?$)/i, "") : timePart);
+  if (!hhmm) return null;
+
+  const iso = datePart ? parseDateValue(datePart) : toDateInput(fallbackDate);
+  if (!iso) return null;
+
+  const [y, mo, d] = iso.split("-").map(Number);
+  const [h, min] = hhmm.split(":").map(Number);
+  const out = new Date(y, mo - 1, d, h, min, seconds);
+  return isNaN(out.getTime()) ? null : out;
+}
+
+// Reexibe os campos no locale corrente (o canônico não muda). Chamado quando o
+// idioma do app chega/muda, pra "14:05" virar "2:05 PM" sem perder o valor.
+function refreshDateTimeFields() {
+  for (const id of ["#manual-start-time", "#manual-end-time"]) {
+    const el = $(id);
+    if (el.dataset.value) setFieldTime(el, el.dataset.value);
+  }
+  const d = $("#manual-date");
+  if (d.dataset.value) setFieldDate(d, d.dataset.value);
+  const s = $("#start-input");
+  if (s.dataset.value) setStartField(new Date(s.dataset.value));
 }
 
 // --- Erros / toast ------------------------------------------------------------
@@ -781,6 +1023,9 @@ async function applyPrefsAll(prefs) {
   const localeChanged = await applyLocale(prefs);
   if (localeChanged) {
     applyI18n();
+    // Campos de hora/data: reexibe no novo idioma preservando o valor canônico
+    // (o texto "14:05" digitado antes vira "2:05 PM" sem virar outro horário).
+    refreshDateTimeFields();
     // Textos que só existem depois do primeiro render (compose/ledger).
     if (!$("#view-main").hidden) { renderCompose(); renderLedger(); }
   }
@@ -815,7 +1060,7 @@ async function boot() {
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type !== "timer:changed") return;
   state.entry = msg.data;
-  if (state.entry) { show("view-main"); renderCompose(); }
+  if (state.entry) { show("view-main"); renderCompose(); renderLedger(); }
   else loadEntries().then(enterIdle);
 });
 
@@ -849,18 +1094,31 @@ $("#btn-billable").addEventListener("click", () => {
 // re-comite o valor que acabou de ser descartado.
 $("#btn-edit-start").addEventListener("click", beginEditStart);
 let escaping = false;
+// Aceita data E hora, então o filtro é a união dos dois conjuntos.
+$("#start-input").addEventListener("input", () => enforceShape($("#start-input"), startShape()));
 $("#start-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter") { e.preventDefault(); $("#start-input").blur(); }
   else if (e.key === "Escape") { e.preventDefault(); escaping = true; cancelEditStart(); }
+  // ↑/↓ ajustam minutos (±1h com Shift), como nos campos manuais.
+  else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    const cur = parseStartField($("#start-input").value, new Date(state.entry?.started_at ?? Date.now()));
+    if (!cur) return;
+    e.preventDefault();
+    cur.setMinutes(cur.getMinutes() + (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 60 : 1));
+    setStartField(cur);
+  }
 });
 $("#start-input").addEventListener("blur", () => {
   if (escaping) { escaping = false; return; }
   if (state.editingStart) commitEditStart();
 });
 
-// Campos manuais ligados.
-$("#manual-start-time").addEventListener("input", syncDurationFromRange);
-$("#manual-end-time").addEventListener("input", syncDurationFromRange);
+// Campos manuais ligados. bindTimeField/bindDateField mantêm o valor canônico em
+// dataset.value a cada tecla e normalizam o texto exibido no blur; o callback é o
+// mesmo sync de antes (duração ↔ intervalo).
+bindTimeField($("#manual-start-time"), syncDurationFromRange);
+bindTimeField($("#manual-end-time"), syncDurationFromRange);
+bindDateField($("#manual-date"));
 $("#manual-duration").addEventListener("input", syncEndFromDuration);
 
 // Enter na descrição: dispara a ação primária do modo atual.

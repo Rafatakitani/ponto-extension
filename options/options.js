@@ -1,11 +1,18 @@
 // Options: única tela que ESCREVE a config. Salvar pede a host permission da
 // api_url (optional_host_permissions) — precisa acontecer no gesto do usuário.
-import { t, applyLocale } from "../shared/i18n.js";
+import { t, applyLocale, locale } from "../shared/i18n.js";
 const $ = (sel) => document.querySelector(sel);
+
+// Instância pública do Ponto: preenchida por padrão pra quem usa o serviço
+// hospedado não ter de digitar nada. Continua editável — self-host é só apagar
+// e pôr a própria URL. Só vale como SUGESTÃO: uma vez salvo, o que manda é o
+// apiUrl no storage (ver o get abaixo).
+const DEFAULT_API_URL = "https://pontotracker.com";
 
 // Reexecutável: roda no boot (locale do browser) e de novo quando o locale do
 // app chega/muda. As mensagens de status vêm de t() na hora, então já respeitam.
 function applyI18n() {
+  document.documentElement.lang = locale() || "pt-BR";
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
 }
 applyI18n();
@@ -22,7 +29,9 @@ function normalizedUrl() {
 }
 
 chrome.storage.local.get(["apiUrl", "token", "reminderHours"]).then((cfg) => {
-  if (cfg.apiUrl) $("#api-url").value = cfg.apiUrl;
+  // Config salva ganha do default: nunca sobrescreve a URL de quem já configurou
+  // (inclusive self-host), só preenche o primeiro acesso.
+  $("#api-url").value = cfg.apiUrl || DEFAULT_API_URL;
   if (cfg.token) $("#token").value = cfg.token;
   $("#reminder-hours").value = cfg.reminderHours ?? 9;
 });
