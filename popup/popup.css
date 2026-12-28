@@ -49,6 +49,27 @@ body { width: 360px; }
 #view-setup p, #view-error p { margin: 0 0 4px; }
 .row { display: flex; gap: 8px; }
 
+/* ── Timers rodando (um por cliente): troca qual está no card ───────────── */
+.timer-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+.timer-chip {
+  height: 24px;
+  max-width: 160px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.timer-chip:hover { border-color: var(--accent); }
+.timer-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.timer-chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+
 /* ── Compose card: a única "instrumento" no topo ────────────────────────── */
 .compose-card {
   background: var(--surface-raised);

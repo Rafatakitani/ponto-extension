@@ -39,6 +39,9 @@
     <!-- Tela principal: compose card (timer/rodando/manual) + ledger por dia.
          Idle e rodando são o MESMO screen; só o card muda de estado. -->
     <section id="view-main" hidden>
+      <!-- Um timer por cliente: um chip por timer rodando + "novo". -->
+      <div class="timer-chips" id="timer-chips" hidden></div>
+
       <div class="compose-card" id="compose" data-mode="timer">
         <!-- Eyebrow: só aparece no modo manual -->
         <p class="compose-eyebrow" id="compose-eyebrow" data-i18n="popup_manual_title" hidden></p>
