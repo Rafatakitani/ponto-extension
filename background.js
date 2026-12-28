@@ -35,36 +35,50 @@ function startOfWeekISO(now = new Date()) {
     + `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
 }
 
-// Cache do timer: o badge lê daqui entre syncs. Fonte da verdade continua o
-// servidor — isto é descartável. Toda escrita mantém badge/alarme coerentes e
-// avisa o popup (broadcast).
-async function setTimerCache(entry) {
+// Cache dos timers rodando (um por cliente): o badge lê daqui entre syncs. Fonte da
+// verdade continua o servidor — isto é descartável. Toda escrita mantém badge/alarme
+// coerentes e avisa o popup (broadcast).
+async function cachedTimers() {
+  const { timerCache } = await chrome.storage.local.get("timerCache");
+  return timerCache?.timers ?? [];
+}
+
+async function setTimerCache(timers) {
   // Só faz broadcast quando a entry MUDA de fato: o tick de 1 min reescreve o
   // cache toda vez, e um broadcast redundante faz o popup re-renderizar,
   // atropelando edições em andamento (descrição) e roubando o foco do usuário.
-  const { timerCache } = await chrome.storage.local.get("timerCache");
-  const prev = timerCache?.entry ?? null;
-  const changed = timerEntriesDiffer(prev, entry);
+  const prev = await cachedTimers();
+  const changed = prev.length !== timers.length || timers.some((e, i) => timerEntriesDiffer(prev[i], e));
 
-  await chrome.storage.local.set({ timerCache: { entry, fetchedAt: Date.now() } });
-  await updateBadge(entry);
-  await scheduleTick(entry);
-  if (changed) broadcast({ type: "timer:changed", data: entry });
+  await chrome.storage.local.set({ timerCache: { timers, fetchedAt: Date.now() } });
+  await updateBadge(timers);
+  await scheduleTick(timers);
+  if (changed) broadcast({ type: "timer:changed", data: timers });
 }
 
-// Compara duas entries pelos campos que o popup renderiza (presença/ausência
-// inclusa). Mudança de tempo decorrido NÃO conta — o cronômetro tica sozinho.
+// Entry rodando que o servidor acabou de devolver: troca no lugar, ou entra na
+// frente se for nova (mesma ordem do servidor).
+async function putTimer(entry) {
+  const timers = await cachedTimers();
+  const known = timers.some((e) => e.id === entry.id);
+  await setTimerCache(known ? timers.map((e) => (e.id === entry.id ? entry : e)) : [entry, ...timers]);
+}
+
+async function dropTimer(id) {
+  await setTimerCache((await cachedTimers()).filter((e) => e.id !== id));
+}
+
+// Compara duas entries pelos campos que o popup renderiza. Mudança de tempo
+// decorrido NÃO conta — o cronômetro tica sozinho.
 function timerEntriesDiffer(a, b) {
-  if (Boolean(a) !== Boolean(b)) return true;
-  if (!a && !b) return false;
   for (const key of ["id", "description", "project_id", "task_id", "started_at", "ended_at", "billable"]) {
     if (a[key] !== b[key]) return true;
   }
   return false;
 }
 
-async function refreshTimer(cfg) {
-  const res = await api.getTimer(cfg);
+async function refreshTimers(cfg) {
+  const res = await api.getTimers(cfg);
   if (res.ok) await setTimerCache(res.data);
   return res;
 }
@@ -84,19 +98,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 async function handle(msg) {
   if (msg.type === "config:get") return { ok: true, data: await getConfig() };
-  if (msg.type === "config:test") return api.getTimer({ apiUrl: msg.payload.apiUrl, token: msg.payload.token });
+  if (msg.type === "config:test") return api.getTimers({ apiUrl: msg.payload.apiUrl, token: msg.payload.token });
 
   const cfg = await getConfig();
   if (!cfg.configured) return { ok: false, status: 0, error: "unconfigured" };
 
   switch (msg.type) {
     case "timer:get":
-      return refreshTimer(cfg);
+      return refreshTimers(cfg);
 
     case "timer:start": {
       const { description, project_id, task_id, tag_ids, billable } = msg.payload;
       const res = await api.startTimer(cfg, { description, project_id, task_id });
-      if (res.status === 409) { await refreshTimer(cfg); return res; }
+      if (res.status === 409) { await refreshTimers(cfg); return res; }
       if (!res.ok) return res;
 
       // POST /timer não aceita tags/billable — segundo passo via PATCH (spec).
@@ -109,19 +123,19 @@ async function handle(msg) {
         const patch = await api.updateEntry(cfg, entry.id, extras);
         if (patch.ok) entry = patch.data; else warning = "extras";
       }
-      await setTimerCache(entry);
+      await putTimer(entry);
       return { ok: true, status: res.status, data: entry, warning };
     }
 
     case "timer:stop": {
-      const res = await api.stopTimer(cfg);
-      if (res.ok || res.status === 404) await setTimerCache(null);
+      const res = await api.stopTimer(cfg, msg.payload.id);
+      if (res.ok || res.status === 404) await dropTimer(msg.payload.id);
       return res;
     }
 
     case "entry:update": {
       const res = await api.updateEntry(cfg, msg.payload.id, msg.payload.attrs);
-      if (res.ok && res.data && !res.data.ended_at) await setTimerCache(res.data);
+      if (res.ok && res.data && !res.data.ended_at) await putTimer(res.data);
       return res;
     }
 
@@ -144,8 +158,8 @@ async function handle(msg) {
 
     case "entry:duplicate": {
       const res = await api.duplicateEntry(cfg, msg.payload.id);
-      if (res.ok) await setTimerCache(res.data);
-      if (res.status === 409) await refreshTimer(cfg);
+      if (res.ok) await putTimer(res.data);
+      if (res.status === 409) await refreshTimers(cfg);
       return res;
     }
 
@@ -156,13 +170,10 @@ async function handle(msg) {
     }
 
     // Apagar uma entry. O popup só oferece delete em entries finalizadas, mas se
-    // por acaso for a que está no cache (a rodando), limpamos badge/alarme.
+    // por acaso for uma das rodando, ela sai do cache (badge/alarme acompanham).
     case "entry:delete": {
       const res = await api.deleteEntry(cfg, msg.payload.id);
-      if (res.ok) {
-        const { timerCache } = await chrome.storage.local.get("timerCache");
-        if (timerCache?.entry?.id === msg.payload.id) await setTimerCache(null);
-      }
+      if (res.ok) await dropTimer(msg.payload.id);
       return res;
     }
 
@@ -219,26 +230,26 @@ async function handle(msg) {
 const ICON_RUNNING = { 16: "assets/icon16.png", 32: "assets/icon32.png", 48: "assets/icon48.png", 128: "assets/icon128.png" };
 const ICON_IDLE = { 16: "assets/icon16-idle.png", 32: "assets/icon32-idle.png", 48: "assets/icon48-idle.png", 128: "assets/icon128-idle.png" };
 
-async function updateBadge(entry) {
-  await chrome.action.setIcon({ path: entry ? ICON_RUNNING : ICON_IDLE });
+async function updateBadge(timers) {
+  await chrome.action.setIcon({ path: timers.length ? ICON_RUNNING : ICON_IDLE });
   await ensureLocale();
   await chrome.action.setTitle({
-    title: entry ? `${t("ext_name")} — ${entry.description || t("notif_no_description")}` : t("ext_name")
+    title: [t("ext_name"), ...timers.map((e) => e.description || t("notif_no_description"))].join(" — ")
   });
 }
 
 // Rodando → tick de 1 min (badge + lembrete). Parado → poll de 5 min pra pegar
 // timer iniciado por fora (app/CLI) e manter o badge honesto.
-async function scheduleTick(entry) {
+async function scheduleTick(timers) {
   await chrome.alarms.clear("ponto-tick");
-  chrome.alarms.create("ponto-tick", { periodInMinutes: entry ? 1 : 5 });
+  chrome.alarms.create("ponto-tick", { periodInMinutes: timers.length ? 1 : 5 });
 }
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== "ponto-tick") return;
   const cfg = await getConfig();
   if (!cfg.configured) return;
-  const res = await api.getTimer(cfg);
+  const res = await api.getTimers(cfg);
   if (!res.ok) return; // rede fora: mantém o cache, tenta no próximo tick
   await setTimerCache(res.data);
   await maybeRemind(cfg, res.data);
@@ -251,8 +262,11 @@ function formatElapsed(ms) {
   return h ? `${h}h${String(m).padStart(2, "0")}` : `${m}m`;
 }
 
-async function maybeRemind(cfg, entry) {
-  if (!entry || !cfg.reminderHours) return;
+async function maybeRemind(cfg, timers) {
+  if (!timers.length || !cfg.reminderHours) return;
+  // O que roda há mais tempo é o esquecido; o id vai na notificação, pro botão
+  // "parar" agir nele e não em outro.
+  const entry = timers.reduce((a, b) => (new Date(b.started_at) < new Date(a.started_at) ? b : a));
   const { snoozeUntil = 0 } = await chrome.storage.local.get("snoozeUntil");
   if (Date.now() < snoozeUntil) return;
   const elapsed = Date.now() - new Date(entry.started_at).getTime();
@@ -265,7 +279,7 @@ async function maybeRemind(cfg, entry) {
 
   // Idioma do app (não do browser) — o SW pode ter renascido desde o prefs:get.
   await ensureLocale();
-  chrome.notifications.create("ponto-reminder", {
+  chrome.notifications.create(`ponto-reminder:${entry.id}`, {
     type: "basic",
     iconUrl: "assets/icon128.png",
     title: t("notif_reminder_title"),
@@ -276,12 +290,13 @@ async function maybeRemind(cfg, entry) {
 }
 
 chrome.notifications.onButtonClicked.addListener(async (id, buttonIndex) => {
-  if (id !== "ponto-reminder") return;
-  chrome.notifications.clear("ponto-reminder");
+  const [kind, entryId] = id.split(":");
+  if (kind !== "ponto-reminder") return;
+  chrome.notifications.clear(id);
   const cfg = await getConfig();
   if (buttonIndex === 0) {
-    const res = await api.stopTimer(cfg);
-    if (res.ok || res.status === 404) await setTimerCache(null);
+    const res = await api.stopTimer(cfg, Number(entryId));
+    if (res.ok || res.status === 404) await dropTimer(Number(entryId));
   } else {
     // "Continuar" silencia por mais uma janela inteira de reminderHours.
     await chrome.storage.local.set({ snoozeUntil: Date.now() + cfg.reminderHours * 3600000 });
@@ -295,16 +310,21 @@ chrome.commands.onCommand.addListener(async (command) => {
   const cfg = await getConfig();
   if (!cfg.configured) return chrome.runtime.openOptionsPage();
 
-  const current = await api.getTimer(cfg);
+  const current = await api.getTimers(cfg);
   if (!current.ok) return;
 
   // Idioma do app antes de qualquer notify() deste handler (o SW pode ter
   // renascido). Aplicado uma vez; os t() abaixo já resolvem no locale certo.
   await ensureLocale();
-  if (current.data) {
-    const res = await api.stopTimer(cfg);
+  if (current.data.length > 1) {
+    // O atalho não mostra qual timer pararia: com mais de um, quem escolhe é o popup.
+    await setTimerCache(current.data);
+    notify(t("notif_many_running", [String(current.data.length)]));
+  } else if (current.data.length) {
+    const { id } = current.data[0];
+    const res = await api.stopTimer(cfg, id);
     if (res.ok || res.status === 404) {
-      await setTimerCache(null);
+      await setTimerCache([]);
       notify(res.status === 204
         ? t("notif_discarded")
         : t("notif_stopped", [formatElapsed(res.data ? new Date(res.data.ended_at) - new Date(res.data.started_at) : 0)]));
@@ -314,8 +334,8 @@ chrome.commands.onCommand.addListener(async (command) => {
     const projects = await api.projects(cfg);
     const def = projects.ok ? (projects.data || []).find((p) => p.default && !p.archived_at) : null;
     const res = await api.startTimer(cfg, { description: "", project_id: def ? def.id : null, task_id: null });
-    if (res.ok) { await setTimerCache(res.data); notify(t("notif_started")); }
-    else if (res.status === 409) await refreshTimer(cfg);
+    if (res.ok) { await putTimer(res.data); notify(t("notif_started")); }
+    else if (res.status === 409) await refreshTimers(cfg);
   }
 });
 
@@ -326,10 +346,9 @@ function notify(message) {
 // --- Boot do SW: badge/alarme coerentes já na carga ----------------------------
 
 async function init() {
-  const { timerCache } = await chrome.storage.local.get("timerCache");
-  const entry = timerCache?.entry ?? null;
-  await updateBadge(entry);
-  await scheduleTick(entry);
+  const timers = await cachedTimers();
+  await updateBadge(timers);
+  await scheduleTick(timers);
 }
 chrome.runtime.onInstalled.addListener(init);
 chrome.runtime.onStartup.addListener(init);

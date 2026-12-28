@@ -23,7 +23,7 @@
   "popup_search_placeholder": { "message": "Buscar…" },
   "popup_error_auth": { "message": "Token inválido ou revogado. Reconfigure a extensão." },
   "popup_error_network": { "message": "Servidor inacessível. Ele está de pé?" },
-  "popup_error_conflict": { "message": "Já havia um timer rodando — sincronizei com o servidor." },
+  "popup_error_conflict": { "message": "Este cliente já tem um timer rodando." },
   "popup_error_extras": { "message": "Timer iniciado, mas tags/faturável não foram aplicados." },
   "popup_discarded": { "message": "Entrada de duração zero descartada." },
 
@@ -63,6 +63,8 @@
   "options_invalid_url": { "message": "URL inválida — use http(s)://…" },
   "options_perm_denied": { "message": "Permissão de acesso ao servidor negada pelo navegador." },
 
+  "popup_new_timer": { "message": "novo timer" },
+  "notif_many_running": { "message": "$COUNT$ timers rodando. Abra o popup pra escolher qual parar.", "placeholders": { "count": { "content": "$1" } } },
   "notif_started": { "message": "Timer iniciado" },
   "notif_stopped": { "message": "Timer parado — $ELAPSED$", "placeholders": { "elapsed": { "content": "$1" } } },
   "notif_discarded": { "message": "Timer parado (duração zero, descartado)" },

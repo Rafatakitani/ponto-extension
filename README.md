@@ -9,6 +9,8 @@ self-hosted. Traz o timer pra dentro do navegador:
   faturável.
 - **Badge** no ícone mostra o timer rodando.
 - **Atalho global** (`Ctrl+Shift+Space`) pra iniciar/parar sem abrir o popup.
+- **Um timer por cliente** — com mais de um rodando, o popup troca entre eles e o
+  atalho pede pra escolher lá em vez de adivinhar qual parar.
 - **Lembrete de timer esquecido** — avisa quando o timer passa de N horas rodando.
 
 Extensão Manifest V3, zero-build (sem Node, sem bundler — arquivos servidos como
@@ -56,6 +58,8 @@ tracker. It brings the timer into your browser:
 - **Timer popup** — start/stop from any tab, with project, task, tags and billable.
 - **Badge** on the icon shows the running timer.
 - **Global shortcut** (`Ctrl+Shift+Space`) to start/stop without opening the popup.
+- **One timer per client** — with several running, the popup switches between them and
+  the shortcut asks you to choose there instead of guessing which one to stop.
 - **Forgotten-timer reminder** — warns when the timer has been running past N hours.
 
 Manifest V3 extension, zero-build (no Node, no bundler — files served as-is).

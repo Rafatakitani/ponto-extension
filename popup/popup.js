@@ -50,7 +50,8 @@ function applyI18n() {
 applyI18n();
 
 const state = {
-  entry: null,            // entry rodando ou null
+  timers: [],             // entries rodando (uma por cliente), a mais recente primeiro
+  entry: null,            // a que está no card, ou null (nenhuma, ou compondo outra)
   catalog: { projects: [], tags: [] },
   tasks: [],              // tasks do projeto selecionado
   entries: [],            // 1ª página do histórico (finalizadas), started_at DESC
@@ -84,6 +85,43 @@ function formatClockTime(date) {
 }
 function projectOf(entry) { return state.catalog.projects.find((p) => p.id === entry?.project_id) || null; }
 
+// --- Timers rodando (um por cliente) -------------------------------------------
+
+// Recebe a lista do servidor. Mantém no card a entry que já estava lá enquanto ela
+// rodar; compondo outra (entry null com timers), continua compondo.
+function setTimers(timers) {
+  const composing = !state.entry && state.timers.length > 0;
+  const shown = timers.find((e) => e.id === state.entry?.id);
+  state.timers = timers;
+  showTimer(composing ? null : shown || timers[0] || null);
+}
+
+// Põe no card um timer rodando, ou null pra compor um novo.
+function showTimer(entry) {
+  if (entry?.id !== state.entry?.id) state.editingStart = false;
+  state.entry = entry;
+}
+
+function renderTimerChips() {
+  const box = $("#timer-chips");
+  box.hidden = state.timers.length === 0;
+  box.replaceChildren(...[...state.timers, null].map((entry) => {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "timer-chip";
+    chip.textContent = entry
+      ? projectOf(entry)?.name || entry.description || t("popup_no_project")
+      : `+ ${t("popup_new_timer")}`;
+    if (entry) chip.title = entry.description || t("popup_no_description");
+    chip.setAttribute("aria-pressed", String((entry?.id ?? null) === (state.entry?.id ?? null)));
+    chip.addEventListener("click", () => {
+      if (entry) { showTimer(entry); renderCompose(); }
+      else { state.entry = null; enterIdle(); }
+    });
+    return chip;
+  }));
+}
+
 // --- Compose card: estados (timer / rodando / manual) -------------------------
 
 function renderCompose() {
@@ -91,6 +129,7 @@ function renderCompose() {
   const running = Boolean(state.entry);
   card.dataset.running = running ? "true" : "false";
   card.dataset.mode = state.mode;
+  renderTimerChips();
 
   // Visibilidade por estado. A meta-row (projeto/task/tags/faturável) fica SEMPRE
   // visível — inclusive rodando, pra editar no meio do timer (cada mudança faz
@@ -201,10 +240,19 @@ function commitEditStart() {
 
 // Persiste um atributo da entry RODANDO (PATCH). Usado quando a meta-row é editada
 // no meio do timer. Atualiza o cache local da entry pra o render seguir coerente.
-function patchRunning(attrs) {
+async function patchRunning(attrs) {
   if (!state.entry) return;
-  Object.assign(state.entry, attrs);
-  send("entry:update", { id: state.entry.id, attrs });
+  const entry = state.entry;
+  const before = { ...entry };
+  Object.assign(entry, attrs);
+  const res = await send("entry:update", { id: entry.id, attrs });
+  // Recusado (ex.: o cliente do novo projeto já tem timer rodando): volta ao que está
+  // no servidor em vez de mostrar uma troca que não aconteceu.
+  if (res.status !== 422) return;
+  Object.assign(entry, before);
+  delete $("#compose").dataset.syncedEntry;
+  toast(res.error);
+  renderCompose();
 }
 
 // --- Meta chips ---------------------------------------------------------------
@@ -428,15 +476,16 @@ function renderLedger() {
   // Ledger = semana atual (o SERVIDOR filtra por `?since=segunda 00:00`, total
   // exato) + os 5 últimos finalizados, pra virada da semana não deixar o popup
   // vazio. O timer RODANDO não vira linha (ele está no topo), mas entra no total
-  // do dia e da semana, que seguem contando a cada segundo.
+  // do dia e da semana, que seguem contando a cada segundo. Com vários rodando (um
+  // por cliente), o total soma todos, como no app.
   const weekStart = startOfWeek(new Date());
   const finished = state.entries.filter((e) => e.ended_at && e.duration_seconds != null);
   const shown = finished.filter((e, i) => i < 5 || new Date(e.started_at).getTime() >= weekStart);
-  const running = state.entry && new Date(state.entry.started_at);
-  const runningSeconds = () => (running ? (Date.now() - running.getTime()) / 1000 : 0);
+  const running = state.timers.map((e) => new Date(e.started_at));
+  const runningSeconds = (dates) => dates.reduce((sum, d) => sum + (Date.now() - d.getTime()) / 1000, 0);
 
   // Vazio de verdade só sem nenhum registro (nem semana, nem timer rodando).
-  const empty = shown.length === 0 && !running;
+  const empty = shown.length === 0 && !running.length;
   $("#ledger").hidden = empty;
   $("#ledger-empty").hidden = !empty;
   $("#week-line").hidden = empty;
@@ -445,10 +494,10 @@ function renderLedger() {
     return;
   }
 
-  // Agrupa por dia (started_at DESC já vem do servidor). O dia do timer rodando
+  // Agrupa por dia (started_at DESC já vem do servidor). O dia de cada timer rodando
   // entra primeiro, mesmo que ainda não tenha nada finalizado.
   const groups = new Map();
-  if (running) groups.set(dayKey(running), { date: running, rows: [] });
+  for (const date of running) groups.set(dayKey(date), { date, rows: [] });
   for (const e of shown) {
     const date = new Date(e.started_at);
     const k = dayKey(date);
@@ -459,17 +508,17 @@ function renderLedger() {
   const weekFinished = finished
     .filter((e) => new Date(e.started_at).getTime() >= weekStart)
     .reduce((sum, e) => sum + e.duration_seconds, 0);
-  const runningInWeek = running && running.getTime() >= weekStart;
+  const runningInWeek = running.filter((d) => d.getTime() >= weekStart);
   $("#week-line").querySelector(".week-label").textContent = t("popup_this_week");
   $("#week-total").hidden = false;
 
-  const ticks = [() => { $("#week-total").textContent = formatHM(weekFinished + (runningInWeek ? runningSeconds() : 0)); }];
+  const ticks = [() => { $("#week-total").textContent = formatHM(weekFinished + runningSeconds(runningInWeek)); }];
 
   for (const [k, { date, rows }] of groups) {
     const group = document.createElement("div");
     group.className = "day-group";
     const total = rows.reduce((sum, e) => sum + e.duration_seconds, 0);
-    const live = running && k === dayKey(running);
+    const live = running.filter((d) => k === dayKey(d));
 
     const head = document.createElement("div");
     head.className = "day-header";
@@ -478,7 +527,7 @@ function renderLedger() {
     name.textContent = dayLabel(date);
     const dtot = document.createElement("span");
     dtot.className = "day-total tabular-nums";
-    if (live) ticks.push(() => { dtot.textContent = formatHM(total + runningSeconds()); });
+    if (live.length) ticks.push(() => { dtot.textContent = formatHM(total + runningSeconds(live)); });
     else dtot.textContent = formatHM(total);
     head.append(name, dtot);
     group.appendChild(head);
@@ -489,7 +538,7 @@ function renderLedger() {
 
   const tick = () => ticks.forEach((f) => f());
   tick();
-  if (running) state.ledgerHandle = setInterval(tick, 1000);
+  if (running.length) state.ledgerHandle = setInterval(tick, 1000);
 }
 
 function renderEntryRow(e) {
@@ -586,12 +635,18 @@ function toggleEntryMenu(entry, row, anchor) {
 
 async function resumeEntry(id) {
   const res = await send("entry:duplicate", { id });
-  if (res.ok) { state.entry = res.data; renderCompose(); renderLedger(); }
+  if (res.ok) { addTimer(res.data); renderCompose(); renderLedger(); }
   else if (res.status === 409) toast(t("popup_error_conflict"));
   else fail(res);
 }
 
 // --- Ações do timer -----------------------------------------------------------
+
+// Timer recém-criado: entra na lista (o broadcast do SW pode ter chegado antes) e no card.
+function addTimer(entry) {
+  state.timers = [entry, ...state.timers.filter((e) => e.id !== entry.id)];
+  showTimer(entry);
+}
 
 async function start() {
   const res = await send("timer:start", {
@@ -602,7 +657,7 @@ async function start() {
     billable: billableOn()
   });
   if (res.ok) {
-    state.entry = res.data;
+    addTimer(res.data);
     if (res.warning === "extras") toast(t("popup_error_extras"));
     renderCompose();
     renderLedger();
@@ -611,14 +666,15 @@ async function start() {
 }
 
 async function stop() {
-  const res = await send("timer:stop");
-  if (res.ok) {
-    state.entry = null;
-    if (res.status === 204) toast(t("popup_discarded"));
-    await loadEntries();
-    enterIdle();
-  } else if (res.status === 404) { state.entry = null; enterIdle(); }
-  else fail(res);
+  const { id } = state.entry;
+  const res = await send("timer:stop", { id });
+  if (!res.ok && res.status !== 404) return fail(res);
+  if (res.status === 204) toast(t("popup_discarded"));
+  const rest = state.timers.filter((e) => e.id !== id);
+  state.timers = rest;
+  if (state.entry?.id === id) showTimer(rest[0] || null);
+  await loadEntries();
+  renderTimers();
 }
 
 // --- Modo manual --------------------------------------------------------------
@@ -974,6 +1030,14 @@ async function loadEntries() {
   if (r.ok) state.entries = r.data;
 }
 
+// Card e ledger conforme o que está em `state.entry`.
+function renderTimers() {
+  if (!state.entry) return enterIdle();
+  show("view-main");
+  renderCompose();
+  renderLedger();
+}
+
 function enterIdle() {
   clearInterval(state.clockHandle);
   resetCompose();
@@ -1049,7 +1113,7 @@ async function boot() {
   const defaultProject = state.catalog.projects.find((p) => p.default);
   if (defaultProject) await selectProject(defaultProject.id);
   await loadEntries();
-  state.entry = timer.data;
+  setTimers(timer.data);
   show("view-main");
   renderCompose();
   renderLedger();
@@ -1059,9 +1123,12 @@ async function boot() {
 // Mudança externa (atalho, app, 409 re-sync): re-render.
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type !== "timer:changed") return;
-  state.entry = msg.data;
-  if (state.entry) { show("view-main"); renderCompose(); renderLedger(); }
-  else loadEntries().then(enterIdle);
+  const before = state.entry?.id;
+  const stopped = state.timers.some((e) => !msg.data.some((x) => x.id === e.id));
+  setTimers(msg.data);
+  // Compondo: só os chips e o total mudam, sem apagar o que está sendo digitado.
+  const render = () => (state.entry || before ? renderTimers() : (renderTimerChips(), renderLedger()));
+  if (stopped) loadEntries().then(render); else render();
 });
 
 // --- Listeners ----------------------------------------------------------------
@@ -1073,7 +1140,7 @@ $("#btn-retry").addEventListener("click", boot);
 $("#btn-refresh").addEventListener("click", async () => {
   const [timer, catalog] = await Promise.all([send("timer:get"), send("catalog:get")]);
   if (catalog.ok) state.catalog = catalog.data;
-  if (timer.ok) state.entry = timer.data;
+  if (timer.ok) setTimers(timer.data);
   await loadEntries();
   renderCompose();
   renderLedger();

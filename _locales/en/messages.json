@@ -23,7 +23,7 @@
   "popup_search_placeholder": { "message": "Search…" },
   "popup_error_auth": { "message": "Token invalid or revoked. Reconfigure the extension." },
   "popup_error_network": { "message": "Server unreachable. Is it up?" },
-  "popup_error_conflict": { "message": "A timer was already running — synced with the server." },
+  "popup_error_conflict": { "message": "This client already has a timer running." },
   "popup_error_extras": { "message": "Timer started, but tags/billable weren't applied." },
   "popup_discarded": { "message": "Zero-duration entry discarded." },
 
@@ -63,6 +63,8 @@
   "options_invalid_url": { "message": "Invalid URL — use http(s)://…" },
   "options_perm_denied": { "message": "Server access permission denied by the browser." },
 
+  "popup_new_timer": { "message": "new timer" },
+  "notif_many_running": { "message": "$COUNT$ timers running. Open the popup to choose which one to stop.", "placeholders": { "count": { "content": "$1" } } },
   "notif_started": { "message": "Timer started" },
   "notif_stopped": { "message": "Timer stopped — $ELAPSED$", "placeholders": { "elapsed": { "content": "$1" } } },
   "notif_discarded": { "message": "Timer stopped (zero duration, discarded)" },
